@@ -1,0 +1,116 @@
+# azure-pipelines.yml
+# SentinelOps-Lite: Build -> Test -> AI Agent Gate -> Deploy to AWS Elastic Beanstalk
+
+trigger:
+  - main
+
+pool:
+  vmImage: "ubuntu-latest"
+
+variables:
+  - group: secrets   # created in Part 9 of the guide
+
+stages:
+
+  # ---------- STAGE 1: BUILD & TEST ----------
+  - stage: BuildAndTest
+    displayName: "Build and Test"
+    jobs:
+      - job: RunTests
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.11"
+
+          - script: |
+              cd app
+              pip install -r requirements.txt
+            displayName: "Install app dependencies"
+
+          - script: |
+              cd app
+              pytest -v | tee ../test_results.txt
+            displayName: "Run unit tests"
+
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: "$(System.DefaultWorkingDirectory)/test_results.txt"
+              artifact: "test-results"
+
+  # ---------- STAGE 2: AI AGENT GATE ----------
+  - stage: AIAgentGate
+    displayName: "AI Agent Review"
+    dependsOn: BuildAndTest
+    jobs:
+      - job: AgentReview
+        steps:
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              artifact: "test-results"
+              path: "$(System.DefaultWorkingDirectory)"
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.11"
+
+          - script: |
+              pip install -r pipeline/requirements.txt
+            displayName: "Install agent dependencies"
+
+          - script: |
+              python pipeline/agent.py
+            displayName: "Ask AI agent for go/no-go decision"
+            env:
+              GEMINI_API_KEY: $(GEMINI_API_KEY)
+
+  # ---------- STAGE 3: DEPLOY TO AWS ----------
+  - stage: DeployToAWS
+    displayName: "Deploy to AWS Elastic Beanstalk"
+    dependsOn: AIAgentGate
+    condition: succeeded()
+    jobs:
+      - job: Deploy
+        steps:
+          - script: |
+              pip install awsebcli --upgrade
+            displayName: "Install EB CLI"
+
+          - script: |
+              cd app
+              eb init "$(EB_APP_NAME)" --platform "Python 3.11" --region $(AWS_REGION)
+              eb deploy $(EB_ENV_NAME)
+            displayName: "Deploy to Elastic Beanstalk"
+            env:
+              AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+              AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_KEY)
+
+  - stage: PipelineReview
+    displayName: "AI Pipeline Review"
+    dependsOn:
+      - BuildAndTest
+      - AIAgentGate
+      - DeployToAWS
+
+    condition: always()
+
+    jobs:
+      - job: Review
+        steps:
+
+        - task: UsePythonVersion@0
+          inputs:
+            versionSpec: "3.11"
+
+        - script: |
+            pip install -r pipeline/requirements.txt
+
+        - script: |
+            python pipeline/review_agent.py
+          env:
+            GEMINI_API_KEY: $(GEMINI_API_KEY)
+            BUILD_TEST_RESULT: $[ stageDependencies.BuildAndTest.RunTests.result ]
+            AI_GATE_RESULT: $[ stageDependencies.AIAgentGate.AgentReview.result ]
+            DEPLOY_RESULT: $[ stageDependencies.DeployToAWS.Deploy.result ]
+            CLOUD_PROVIDER: $(CLOUD_PROVIDER)
+
+        # upload reports based on CLOUD_PROVIDER
